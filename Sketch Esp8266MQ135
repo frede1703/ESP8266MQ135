@@ -1,0 +1,160 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+
+const char* ssid = "XXXXXX";
+const char* password = "XXXXXX";
+
+ESP8266WebServer server(80);
+
+const int mq135Pin = A0;
+
+// Variáveis para armazenamento dos dados dos últimos 30 minutos
+const int maxReadings = 30;
+float sensorReadings[maxReadings];
+unsigned long previousMillis = 0;
+const long interval = 60000; // 1 minuto (60000 ms)
+
+int readingIndex = 0;
+
+// Função para converter o valor analógico do MQ135 para PPM
+float getPPM(int sensorValue) {
+  // Esta é uma fórmula de conversão aproximada.
+  // Pode ser ajustada para maior precisão se calibrada.
+  float VRL = sensorValue * (3.3 / 1024.0);
+  float RS = (3.3 / VRL - 1.0) * 1000.0;
+  float ratio = RS / 1000.0;
+  return 116.6020682 * pow(ratio, -2.769034857);
+}
+
+// Função para ler o sensor e armazenar no array
+void readSensor() {
+  int rawValue = analogRead(mq135Pin);
+  float ppmValue = getPPM(rawValue);
+  sensorReadings[readingIndex] = ppmValue;
+  readingIndex = (readingIndex + 1) % maxReadings;
+}
+
+// Rota para fornecer os dados em formato JSON
+void handleData() {
+  String json = "[";
+  for (int i = 0; i < maxReadings; i++) {
+    int index = (readingIndex + i) % maxReadings;
+    json += String(sensorReadings[index], 2); // 2 casas decimais
+    if (i < maxReadings - 1) {
+      json += ",";
+    }
+  }
+  json += "]";
+  server.send(200, "application/json", json);
+}
+
+// Função para exibir a página HTML com o gráfico
+void handleRoot() {
+  String html = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Monitoramento MQ135</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        body { font-family: Arial, sans-serif; background-color: #f0f0f0; margin: 0; padding: 20px; text-align: center; }
+        .container { background-color: #fff; padding: 20px; border-radius: 8px; box-shadow: 0 0 10px rgba(0, 0, 0, 0.1); display: inline-block; }
+        h1 { color: #333; }
+        p { color: #666; }
+        canvas { max-width: 100%; height: auto; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Qualidade do Ar (MQ135)</h1>
+        <p>Dados dos últimos 30 minutos (leitura a cada 1 min)</p>
+        <canvas id="myChart"></canvas>
+    </div>
+
+    <script>
+        const ctx = document.getElementById('myChart').getContext('2d');
+        const myChart = new Chart(ctx, {
+            type: 'line',
+            data: {
+                labels: Array.from({length: 30}, (_, i) => `-${30 - i} min`),
+                datasets: [{
+                    label: 'PPM (Partes por Milhão)',
+                    data: [],
+                    borderColor: 'rgb(75, 192, 192)',
+                    tension: 0.1,
+                    fill: false
+                }]
+            },
+            options: {
+                scales: {
+                    y: {
+                        beginAtZero: true,
+                        title: {
+                            display: true,
+                            text: 'PPM (Partes por Milhão)'
+                        }
+                    },
+                    x: {
+                        title: {
+                            display: true,
+                            text: 'Tempo (min)'
+                        }
+                    }
+                }
+            }
+        });
+
+        async function fetchData() {
+            const response = await fetch('/data');
+            const data = await response.json();
+            return data;
+        }
+        
+        async function updateChart() {
+            const sensorValues = await fetchData();
+            myChart.data.datasets[0].data = sensorValues;
+            myChart.update();
+        }
+
+        updateChart();
+        setInterval(updateChart, 60000);
+    </script>
+</body>
+</html>
+)rawliteral";
+  server.send(200, "text/html", html);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(10);
+  
+  Serial.print("Conectando-se a ");
+  Serial.println(ssid);
+  WiFi.begin(ssid, password);
+  
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  
+  Serial.println("\nWiFi conectado!");
+  Serial.print("Endereço IP: ");
+  Serial.println(WiFi.localIP());
+  
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+  
+  unsigned long currentMillis = millis();
+  
+  if (currentMillis - previousMillis >= interval) {
+    previousMillis = currentMillis;
+    readSensor();
+  }
+}
